@@ -106,38 +106,42 @@ def step_choose_tan_medium(client: FinTS3PinTanClient) -> None:
     client.set_tan_medium(chosen)
 
 
-def step_login_and_tan(client: FinTS3PinTanClient) -> None:
-    """Oeffne den Dialog; falls die Bank eine TAN verlangt, interaktiv loesen."""
-    with client:
-        # Trigger fuer den initialen Dialog: Konten abrufen.
-        result = client.get_sepa_accounts()
-
-        # Manche Banken verlangen die TAN bereits beim Dialog-Init.
-        challenge = client.init_tan_response
-        if challenge is None and isinstance(result, NeedTANResponse):
-            challenge = result
-
-        while isinstance(challenge, NeedTANResponse):
-            _line("")
-            _line(">> pushTAN-Freigabe noetig.")
-            if challenge.challenge:
-                _line(f"   Challenge: {challenge.challenge}")
-            if getattr(challenge, "decoupled", False):
-                # Decoupled (DKB-App, 940): TAN wird ignoriert, die Freigabe kommt
-                # asynchron in der App. send_tan() liefert erneut NeedTANResponse,
-                # bis bestaetigt ist -> pollen statt einmalig senden (python-fints#183,
-                # send_tan-Doc: "If decoupled is True, the tan parameter is ignored").
-                _line("   Bestaetige die Freigabe jetzt in der DKB-App ...")
+def _solve_tan(client: FinTS3PinTanClient, challenge, timeout_s: int = 300):
+    """Loese eine TAN-Anforderung; bei DKB-App (decoupled) bis zur Freigabe pollen."""
+    while isinstance(challenge, NeedTANResponse):
+        _line("")
+        _line(">> pushTAN-Freigabe noetig.")
+        if challenge.challenge:
+            _line(f"   Challenge: {challenge.challenge}")
+        if getattr(challenge, "decoupled", False):
+            _line("   Bestaetige die Freigabe jetzt in der DKB-App (max. 5 Minuten) ...")
+            waited = 0
+            sleep(3)
+            challenge = client.send_tan(challenge, "")
+            while isinstance(challenge, NeedTANResponse):
+                if waited >= timeout_s:
+                    raise RuntimeError("Keine Freigabe in der DKB-App innerhalb von 5 Minuten.")
+                sleep(3)
+                waited += 3
                 challenge = client.send_tan(challenge, "")
-                while isinstance(challenge, NeedTANResponse):
-                    sleep(1)
-                    challenge = client.send_tan(challenge, "")
-            else:
-                tan = input("   TAN eingeben: ").strip()
-                challenge = client.send_tan(challenge, tan)
+        else:
+            tan = input("   TAN eingeben: ").strip()
+            challenge = client.send_tan(challenge, tan)
+    return challenge
 
-        # Nach erfolgreicher Freigabe ein zweites Mal Konten holen (bestaetigt SCA).
-        accounts = client.get_sepa_accounts()
+
+def step_login_and_tan(client: FinTS3PinTanClient) -> None:
+    """Oeffne den Dialog, warte ZUERST auf die Freigabe (DKB schickt sie beim
+    Dialog-Init), erst danach Konten abrufen. Vorher wurde sofort HKSPA gesendet,
+    die DKB lehnte das mit 9800/9050/9210 ab, waehrend der Push noch offen war."""
+    with client:
+        _solve_tan(client, client.init_tan_response)
+
+        result = client.get_sepa_accounts()
+        if isinstance(result, NeedTANResponse):
+            result = _solve_tan(client, result)
+        accounts = result if not isinstance(result, NeedTANResponse) else client.get_sepa_accounts()
+
         _line("")
         _line(f"[ok] Login erfolgreich, {len(accounts)} Konto/Konten sichtbar:")
         for a in accounts:
